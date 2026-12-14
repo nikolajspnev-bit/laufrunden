@@ -775,7 +775,10 @@ footer a{color:inherit}
     </div>
     <div class="row">
       <button type="button" id="gpx">GPX speichern</button>
+      <button type="button" id="share">Runde teilen</button>
+      <a id="gmaps" href="#" target="_blank" rel="noopener" style="display:inline-grid;place-items:center;min-height:44px;padding:8px 14px;border-radius:8px;border:2px solid var(--ink);color:var(--ink);text-decoration:none;font-weight:650">In Google Maps öffnen</a>
     </div>
+    <p class="hint">Google Maps berechnet den Weg zwischen den Punkten selbst, die Strecke kann dort leicht abweichen. Der Teilen-Link zeigt genau diese Runde.</p>
     <p class="hint">Daten aus OpenStreetMap. „Unbekannt“ heißt, dass dort niemand Belag oder Licht eingetragen hat. Vor allem nachts vorher kurz prüfen.</p>
   </section>
 </form>
@@ -945,6 +948,34 @@ async function route(wps,u,lit){
   return {coords:f.geometry.coordinates, len:+f.properties['track-length'], up:+f.properties['filtered ascend'], msgs:f.properties.messages||[]};
 }
 
+// Stichwege (hin und gleich wieder zurück) erkennen
+const key=c=>c[0].toFixed(6)+','+c[1].toFixed(6);
+function hav(a,b){const dLa=rad(b[1]-a[1]),dLo=rad(b[0]-a[0]),x=Math.sin(dLa/2)**2+Math.cos(rad(a[1]))*Math.cos(rad(b[1]))*Math.sin(dLo/2)**2;return 2*R_E*Math.asin(Math.sqrt(x))}
+function despur(coords){
+  const st=[];
+  for(const c of coords){
+    if(st.length && key(st[st.length-1])===key(c)) continue;
+    if(st.length>=2 && key(st[st.length-2])===key(c)){ st.pop(); continue }
+    st.push(c);
+  }
+  return st;
+}
+function pathLen(cs){let s=0;for(let i=1;i<cs.length;i++)s+=hav(cs[i-1],cs[i]);return s}
+function spurLen(coords){return Math.max(0,pathLen(coords)-pathLen(despur(coords)))}
+function fixSpurs(coords,wps){
+  const clean=despur(coords), keep=new Set(clean.map(key));
+  let changed=false;
+  const out=wps.map((w,i)=>{
+    if(i===0||i===wps.length-1) return w;
+    const p=[w.lon,w.lat]; let bi=0,bd=Infinity;
+    coords.forEach((c,j)=>{const d=hav(p,c);if(d<bd){bd=d;bi=j}});
+    if(keep.has(key(coords[bi]))) return w;
+    let ci=0,cd=Infinity; clean.forEach((c,j)=>{const d=hav(coords[bi],c);if(d<cd){cd=d;ci=j}});
+    changed=true; return {lat:clean[ci][1],lon:clean[ci][0]};
+  });
+  return changed?out:null;
+}
+
 async function plan(newVariant){
   if(busy) return;
   if(!start){status('Erst einen Startpunkt wählen.',true);return}
@@ -960,11 +991,17 @@ async function plan(newVariant){
   try{
     for(let i=0;i<5;i++){
       status(`Berechne Runde … Versuch ${i+1}`);
-      const wps=[start,...loopPoints(start,brg,R,n),start];
+      let wps=[start,...loopPoints(start,brg,R,n),start];
       let res;
       try{ res = await route(wps,u,lit) }
       catch(e){ if(i<4 && /not mapped|position|island/i.test(e.message)){ brg=(brg+70)%360; continue } throw e }
-      if(!best || Math.abs(res.len-T)<Math.abs(best.len-T)){best=res;wpsBest=wps}
+      res.spur = spurLen(res.coords);
+      if(res.spur>40){
+        const fx = fixSpurs(res.coords,wps);
+        if(fx){ try{ const r2=await route(fx,u,lit); r2.spur=spurLen(r2.coords); if(r2.spur<res.spur){res=r2;wps=fx} }catch(e){} }
+      }
+      const score=r=>Math.abs(r.len-T)+3*r.spur;
+      if(!best || score(res)<score(best)){best=res;wpsBest=wps}
       if(Math.abs(res.len-T)/T<=0.04) break;
       R *= Math.pow(T/res.len,0.95);
     }
@@ -982,6 +1019,10 @@ function fmtT(sec){const h=Math.floor(sec/3600),m=Math.round(sec%3600/60);return
 
 function show(res,T,wps){
   lastTrack=res; lastWps=wps;
+  const cs=res.coords, m=8, pick=[];
+  for(let k=1;k<=m;k++) pick.push(cs[Math.round(k*(cs.length-1)/(m+1))]);
+  const f=c=>c[1].toFixed(6)+','+c[0].toFixed(6);
+  $('gmaps').href='https://www.google.com/maps/dir/?api=1&travelmode=walking&origin='+f(cs[0])+'&destination='+f(cs[cs.length-1])+'&waypoints='+encodeURIComponent(pick.map(f).join('|'));
   const ll=res.coords.map(c=>[c[1],c[0]]);
   if(line) map.removeLayer(line);
   line=L.layerGroup([L.polyline(ll,{color:'#fff',weight:9,opacity:.9}),L.polyline(ll,{color:'#ff4f12',weight:5})]).addTo(map);
@@ -1016,6 +1057,32 @@ function bar(b,g,parts){
 }
 
 $('f').addEventListener('submit',e=>{e.preventDefault();plan(false)});
+
+// Teilen: Link mit Wegpunkten und Einstellungen
+function shareUrl(){
+  const u=document.querySelector('input[name=u]:checked').value, l=$('lit').checked?1:0;
+  const w=lastWps.map(p=>p.lat.toFixed(5)+','+p.lon.toFixed(5)).join(';');
+  return location.origin+location.pathname+'#r='+w+'&u='+u+'&l='+l;
+}
+$('share').onclick=async()=>{
+  if(!lastWps) return;
+  const url=shareUrl(), text='Meine Laufrunde ('+(lastTrack.len/1000).toFixed(1).replace('.',',')+' km)';
+  try{ if(navigator.share){ await navigator.share({title:text,text,url}); return } }catch(e){ if(e.name==='AbortError') return }
+  try{ await navigator.clipboard.writeText(url); status('Link kopiert.') }catch(e){ status(url) }
+};
+async function loadShared(){
+  const h=location.hash.slice(1); if(!h.startsWith('r=')) return;
+  const q=new URLSearchParams(h), wps=(q.get('r')||'').split(';').map(x=>x.split(',').map(Number)).filter(a=>a.length===2&&a.every(isFinite)).map(a=>({lat:a[0],lon:a[1]}));
+  if(wps.length<3) return;
+  const u=['0','1','2'].includes(q.get('u'))?q.get('u'):'2', lit=q.get('l')==='1';
+  $('u'+u).checked=true; $('lit').checked=lit;
+  setStart(wps[0].lat,wps[0].lon,'Geteilte Runde');
+  status('Lade geteilte Runde …'); busy=true;
+  try{ const res=await route(wps,+u,lit); show(res,res.len,wps); $('km').value=(res.len/1000).toFixed(1); status('Geteilte Runde geladen.') }
+  catch(e){ status('Geteilte Runde konnte nicht geladen werden: '+e.message,true) }
+  finally{ busy=false; $('again').disabled=false }
+}
+loadShared();
 $('again').onclick=()=>plan(true);
 
 $('gpx').onclick=()=>{
